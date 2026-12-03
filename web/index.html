@@ -671,7 +671,7 @@ amazon.com/dp/B0F3VQCPXZ"></textarea>
                 <div><label class="f">重试次数</label><input type="number" id="retry" value="2" min="0"></div>
               </div>
               <div class="field">
-                <label class="f">图片高清宽度<span class="q" title="提升 URL 里的 SX 尺寸，保留 __CR 裁剪参数。0 = 原样，1464 = 高级 A+ 推荐">?</span></label>
+                <label class="f">图片高清宽度<span class="q" title="只作用于桌面端：提升 URL 里的 SX 尺寸，保留 __CR 裁剪参数。0 = 原样，1464 = 高级 A+ 推荐。移动端图片一律保持亚马逊原始裁切尺寸，不会被放大">?</span></label>
                 <input type="number" id="hires" value="1464" min="0">
               </div>
               <div class="field">
@@ -1257,7 +1257,10 @@ async function restoreTask(){
 
 function fmtLog(l){
   let cls = 't-dim';
-  if(/失败|错误|Error|拦截|警告|warn/i.test(l)) cls='t-err';
+  // 依赖库自带的弃用提示（node DEP0xxx / DeprecationWarning）不是错误，
+  // 例如 "prone to errors" 会误命中下面的 Error 规则，这里先拦住。
+  if(/DeprecationWarning|\[DEP\d{4}\]|trace-deprecation/i.test(l)) cls='t-dim';
+  else if(/失败|错误|Error|拦截|警告|warn/i.test(l)) cls='t-err';
   else if(/完成|->|\[ok\]|has=True|高级A\+/i.test(l)) cls='t-ok';
   return `<span class="${cls}">${esc(l)}</span>`;
 }

@@ -217,6 +217,10 @@ def _collect_mobile_pages(pages, desktop_n: int, mobile_n: int) -> list:
     预热时把它们开在 `?language=en_US&_aplus_mobile=1`，先用这个标记认；
     认不全（例如某个通道启动晚、标签页已经被别人导航过）就按位置补 ——
     移动端标签页是在桌面端之后创建的，`ctx.pages` 的顺序与之基本一致。
+
+    按位置补是**有风险**的：铺位错了会把桌面标签页当移动端用。这里对补位
+    的标签页再验一次 UA，不是 Mobile 就不收 —— 宁可少一路，也不能拿桌面
+    标签页冒充移动端（那会让移动端产物和桌面端一模一样）。
     """
     mob = []
     for pg in pages:
@@ -227,7 +231,13 @@ def _collect_mobile_pages(pages, desktop_n: int, mobile_n: int) -> list:
             continue
     if len(mob) < mobile_n and desktop_n >= 0:
         for pg in pages[desktop_n:desktop_n + mobile_n]:
-            if pg not in mob:
+            if pg in mob:
+                continue
+            try:
+                ua = pg.evaluate("() => navigator.userAgent") or ""
+            except Exception:
+                continue
+            if "Mobile" in ua:
                 mob.append(pg)
     return mob[:mobile_n]
 
@@ -274,11 +284,17 @@ def _scrape_item(task, o, out_root, sku, asin, dom, want, mode,
 
         # 移动端：从预热好的移动标签页池里借一个（同一 context，带登录态）。
         # UA / 视口覆盖绑定在**当前这条连接**上，所以每次借出都要重设一次。
+        # 设不上就**不能**继续：那会拿桌面 DOM 冒充移动端，产物与桌面端完全一样，
+        # 正是「移动端图片像素跟桌面端一样」的来源。
         mob_page, mob_idx = None, None
         if vp == "mobile" and mobile_pages and mobile_locks:
             mob_idx = _acquire_mobile(slot, mobile_locks)
             mob_page = mobile_pages[mob_idx % len(mobile_pages)]
-            sa.apply_mobile_emulation(mob_page)
+            ok_emu = sa.apply_mobile_emulation(
+                mob_page, log=lambda m: print(f"{pre}{m}")) is not None
+            if not ok_emu:
+                print(f"{pre}[warn] 移动端仿真设置失败，改用临时移动上下文")
+                mob_page = None      # 退回 browser.new_context(is_mobile=True)
 
         def _drop_mobile():
             nonlocal mob_idx
@@ -856,6 +872,8 @@ def playwright_browsers():
 
 CFT_API = "https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json"
 NPM_MIRROR = "https://registry.npmmirror.com/-/binary/chrome-for-testing/"
+# Playwright 内核的国内镜像（目录结构同官方 builds/chromium/<rev>/）
+PW_MIRROR = "https://cdn.npmmirror.com/binaries/playwright"
 
 
 def driver_links(version: str):
@@ -1084,19 +1102,47 @@ def _start_playwright_install() -> str:
         try:
             bp = os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "(默认用户目录)"
             t.log(f"内核安装目录：{bp}")
-            cmds = [playwright_cli_cmd("install", "chromium")]
-            if sys.platform.startswith("linux"):
-                cmds.append(playwright_cli_cmd("install-deps"))
-            for cmd in cmds:
-                t.log(f"$ {' '.join(cmd)}")
+            t.log("[提示] 下载过程中若出现 DeprecationWarning 一类提示，是 node "
+                  "运行时的版本提醒，可以忽略，不影响安装结果")
+
+            def run(cmd, extra_env=None, tag=""):
+                e = dict(os.environ)
+                if extra_env:
+                    e.update(extra_env)
+                t.log(f"$ {' '.join(cmd)}" + (f"   {tag}" if tag else ""))
+                bad = 0
                 pr = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT, text=True,
                                       encoding="utf-8", errors="replace",
-                                      cwd=str(HERE))
+                                      cwd=str(HERE), env=e)
                 for line in pr.stdout:
-                    t.log(line.rstrip())
+                    s = line.rstrip()
+                    t.log(s)
+                    if re.search(r"Failed to download|ECONNRESET|ETIMEDOUT|"
+                                 r"EAI_AGAIN|getaddrinfo|socket hang up|"
+                                 r"timed out", s, re.I):
+                        bad += 1
                 pr.wait()
                 t.log(f"[exit] {pr.returncode}")
+                return pr.returncode, bad
+
+            cmd = playwright_cli_cmd("install", "chromium")
+            rc_all, bad = run(cmd)
+            # 官方源在国内经常连不上（CDN 超时），自动换国内镜像再来一次
+            if (rc_all != 0 or bad) and not playwright_browsers().get("ok"):
+                t.log("[重试] 官方源不可用，改用国内镜像 …")
+                rc_all, bad = run(cmd, {"PLAYWRIGHT_DOWNLOAD_HOST": PW_MIRROR},
+                                  tag="国内镜像")
+            if sys.platform.startswith("linux"):
+                rc_all, _ = run(playwright_cli_cmd("install-deps"))
+            # 退出码不够说明问题，直接按目录核对，给一句明确结论
+            info = playwright_browsers()
+            if info.get("ok"):
+                t.log(f"[ok] 内核已就绪：{', '.join(info['installed'])}（{info['root']}）")
+            else:
+                t.log(f"[错误] 安装结束但没找到 chromium，目录：{info.get('root')}"
+                      + ("" if rc_all == 0 else f"，退出码 {rc_all}"))
+                t.log("       请检查网络/代理后点「一键修复」重试；公司网络可先关掉代理再装")
             # 装完把新的内核路径同步给池子（下次预热会重新探测）
             try:
                 import playwright

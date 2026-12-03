@@ -332,6 +332,19 @@ def _emu_session(page):
     return s
 
 
+def emulation_alive(page) -> bool:
+    """检查当前标签页的移动端覆盖是否仍然生效。
+
+    Emulation 覆盖挂在 CDP 连接上，连接被回收 / 标签页被顶掉后会静默失效。
+    `location.href` 里带上 _aplus_mobile=1 不代表还在移动态，必须实测 UA。
+    """
+    try:
+        ua = page.evaluate("() => navigator.userAgent") or ""
+        return "Mobile" in ua
+    except Exception:
+        return False
+
+
 def apply_mobile_emulation(page, log=None):
     """把**单个标签页**模拟成移动端（UA / 视口 / 触摸），不影响同 context 的其它标签页。
 
@@ -341,6 +354,7 @@ def apply_mobile_emulation(page, log=None):
     标签页仍是持久 context 里的普通标签页 —— 登录态共享、窗口里看得见。
 
     覆盖绑定在当前 CDP 连接上：连接断开后浏览器会自动回到桌面形态，重连需重新调用。
+    返回 cdp session（调用方需持有，drop 掉就等于关掉覆盖）；失败返回 None。
     """
     say = log or (lambda *a, **k: None)
     for attempt in (1, 2):
@@ -361,6 +375,9 @@ def apply_mobile_emulation(page, log=None):
             })
             cdp.send("Emulation.setTouchEmulationEnabled",
                      {"enabled": True, "maxTouchPoints": 5})
+            # 下发完立刻回读一次，确认真的生效 —— 否则后面会静默抓到桌面页
+            if not emulation_alive(page):
+                raise RuntimeError("UA 覆盖未生效（navigator.userAgent 仍是桌面）")
             return cdp
         except Exception as e:
             _EMU_SESSIONS.pop(id(page), None)      # 会话已失效，重建一次
@@ -452,6 +469,28 @@ def raw_img_url(img) -> str:
     if u.startswith("//"):
         u = "https:" + u
     return u
+
+
+def detect_render_mode(html: str) -> str:
+    """判断这段 A+ HTML 是桌面版还是移动版渲染的结果。
+
+    亚马逊在两端的 A+ 外壳类名不同，是最可靠的判据：
+      桌面：<div cel_widget_id="aplus" class="aplus-v2 desktop ...">
+      移动：<div cel_widget_id="m-aplus" class="aplus-v2 mobile ...">
+
+    返回 "desktop" / "mobile" / ""（无标记，判不出来）。
+
+    为什么要判：移动端靠 CDP 的 Emulation 覆盖来伪装，覆盖绑定在**那条 CDP
+    连接**上，连接一断就失效。一旦失效，标签页会按桌面渲染，抓到的其实是
+    桌面 A+，却会被存进 mobile/ 目录 —— 对外表现就是「移动端和桌面端图片
+    一模一样」。这是必须拦住的静默错误。
+    """
+    h = html or ""
+    if 'cel_widget_id="m-aplus"' in h or "aplus-v2 mobile" in h:
+        return "mobile"
+    if 'cel_widget_id="aplus"' in h or "aplus-v2 desktop" in h:
+        return "desktop"
+    return ""
 
 
 def img_size_from_url(url: str):
@@ -741,9 +780,22 @@ def ext_from(url: str = "", content_type: str = "") -> str:
     return ".jpg"
 
 
-def image_url_for_download(url: str, hires: int = 0) -> str:
-    """把 URL 里的 _SX970_ 提升到指定宽度（保留 __CR 裁剪参数，构图不变）"""
+def image_url_for_download(url: str, hires: int = 0, viewport: str = "") -> str:
+    """把 URL 里的 _SX970_ 提升到指定宽度（保留 __CR 裁剪参数，构图不变）
+
+    ⚠️ viewport="mobile" 时**绝不能提升**。移动端 A+ 的图是亚马逊另存的
+    「竖版裁切」版本（如 __CR0,0,600,450_PT0_SX600_），它的 __CR 裁剪矩形
+    决定了构图。把 SX600 改成 SX1464 之后，图床虽然会给出更大的像素
+    （实测 600x450 -> 1464x1098），但那是把**同一块 600x450 区域**放大，
+    既没有构图信息，也和桌面端 1464x600 完全是两张不同的图。
+    对外表现就是「移动端图片像素大小跟桌面端一样」，且两张图看起来对不上。
+
+    历史事故：前端「图片高清宽度」默认 1464，早期对桌面/移动一律套用，
+    导致移动端交付物变成 1464 宽的放大糊图。移动端一律保持原 URL。
+    """
     if not url or not hires:
+        return url
+    if (viewport or "").strip().lower() == "mobile":
         return url
     return re.sub(r"_SX\d+_", f"_SX{int(hires)}_", url)
 
@@ -806,8 +858,10 @@ def _download_one(ctx, url: str, dest_noext: Path, timeout: int = 30000):
 
 
 def save_images(ctx, urls, imgdir: Path, hires: int = 0,
-                skip_existing: bool = False) -> tuple:
+                skip_existing: bool = False, viewport: str = "") -> tuple:
     """下载图片清单到 imgdir，命名 00.jpg / 01.png ...
+
+    viewport="mobile" 时不做高清重写（见 image_url_for_download 的说明）。
 
     返回 (成功张数, 失败张数)
     """
@@ -817,7 +871,7 @@ def save_images(ctx, urls, imgdir: Path, hires: int = 0,
         if skip_existing and find_local_image(imgdir, i):
             ok += 1
             continue
-        target = image_url_for_download(u, hires)
+        target = image_url_for_download(u, hires, viewport=viewport)
         p, _n, err = _download_one(ctx, target, imgdir / f"{i:02d}")
         if p:
             ok += 1
@@ -874,7 +928,8 @@ def package_images(out_root: Path, items, zip_path: Path, ctx=None,
                     local = find_local_image(imgdir, i)
                     if local is None and download_missing:
                         local, _n, _err = _download_one(
-                            ctx, image_url_for_download(u, hires), imgdir / f"{i:02d}")
+                            ctx, image_url_for_download(u, hires, viewport=vp),
+                            imgdir / f"{i:02d}")
                         if local:
                             downloaded += 1
                     if local:
@@ -1269,7 +1324,12 @@ def build_render_html(page, asin: str, viewport: str, wrap_width,
     带质量自检：若克隆时仍有图片没下载完 / 被压扁，就再等一轮重新克隆，
     最多 max_retry 次，取体检最好的一次（避免大图慢加载把尺寸冻成 1px）。
     返回 (html, stats)
+
+    ⚠️ viewport="mobile" 时 hires 会被强制归零：移动端 A+ 图是竖版裁切版，
+    放大 _SX 只会得到同一裁切区域的糊图（详见 image_url_for_download）。
     """
+    if (viewport or "").strip().lower() == "mobile":
+        hires = 0
     ids = active_container_ids(include_brand_story)
     best, best_score = None, -1
 
@@ -1489,6 +1549,18 @@ def fetch_one(browser_ctx_factory, asin: str, domain: str, viewport: str,
                     "product": product_data, "product_only": True}
 
         html = page.content()
+
+        # 移动端必须真的是移动端渲染，否则宁可报错也不能把桌面 DOM 存进 mobile/。
+        # Emulation 覆盖绑定在 CDP 连接上，连接一断就退回桌面渲染；这时页面外壳
+        # 会变成 aplus-v2 desktop，抓下来的图与桌面端完全相同 —— 这就是
+        # 「移动端图片像素跟桌面端一样」的根因。
+        if viewport == "mobile":
+            mode_seen = detect_render_mode(html)
+            if mode_seen == "desktop":
+                raise RuntimeError(
+                    "移动端仿真已失效：页面按桌面渲染（检测到 aplus-v2 desktop），"
+                    "已丢弃本次结果以免把桌面图当成移动端交付。建议点「一键修复」"
+                    "后重跑该 SKU")
         data = parse_aplus(html, asin=asin, viewport=viewport,
                            include_brand_story=include_brand_story, mode=mode)
 
@@ -1515,6 +1587,10 @@ def fetch_one(browser_ctx_factory, asin: str, domain: str, viewport: str,
                     break
         data["url"] = url
         data["fetched_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        # 落一份「这页实际是哪个端渲染的」，便于事后审计两端是否真的独立
+        data["render_mode"] = detect_render_mode(html) or "unknown"
+        if viewport == "mobile" and data["render_mode"] == "desktop":
+            print("    [warn] 移动端重试后仍是桌面渲染，本次结果不可信")
         if product_data:
             data["product"] = product_data
 
@@ -1556,7 +1632,8 @@ def fetch_one(browser_ctx_factory, asin: str, domain: str, viewport: str,
             json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
         if download_images and data.get("images"):
-            got, failed = save_images(ctx, data["images"], d / "images", hires=hires)
+            got, failed = save_images(ctx, data["images"], d / "images", hires=hires,
+                                      viewport=viewport)
             data["downloaded_images"] = got
             if failed:
                 data["download_failed"] = failed
