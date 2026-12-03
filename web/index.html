@@ -1683,19 +1683,26 @@ function startUpdPoll(){
     const bd = $('updBd');
     if(dl.ok === false){
       clearInterval(updPoll); updPoll = null;
-      bd.innerHTML = `<div class="ver-row"><span class="badge err">下载失败</span></div>
-        <div class="notes">${esc(dl.msg || '')}</div>
+      const m = dl.msg || '';
+      // 分清「没下下来」和「下好了但替换没起来」，后者文件其实已经在本地
+      const label = /已下载/.test(m) ? '替换失败' : '下载失败';
+      const retryLabel = /已下载/.test(m) ? '重新下载' : '重试';
+      bd.innerHTML = `<div class="ver-row"><span class="badge err">${label}</span></div>
+        <div class="notes">${esc(m)}</div>
         <div class="actions" style="margin-top:16px">
-          <button class="btn primary" onclick="doUpdate()">重试</button></div>`;
+          <button class="btn primary" onclick="doUpdate()">${retryLabel}</button></div>`;
       return;
     }
     if(dl.ok === true){
       clearInterval(updPoll); updPoll = null;
-      bd.innerHTML = `<div class="ver-row"><span class="badge ok">下载完成</span></div>
+      const restarting = /已开始替换并重启/.test(dl.msg || '');
+      bd.innerHTML = `<div class="ver-row"><span class="badge ok">${restarting ? '正在重启' : '下载完成'}</span></div>
         <div class="notes">${esc(dl.msg || '')}</div>
         <div style="font-size:11.5px;color:var(--dim);margin-top:12px">
-          ${s.frozen ? '程序会自动替换并重启；若长时间未重启，请到安装目录手动运行 APlusWorkbench.exe'
-                     : '文件已保存到 _update 目录，可手动替换'}</div>`;
+          ${restarting
+            ? '程序正在替换并自动重启，请稍候；若 30 秒内没反应，请到安装目录手动运行一次。'
+            : (s.frozen ? '文件已下载到 _update 目录，可手动替换原程序'
+                        : '文件已保存到 _update 目录，可手动替换')}</div>`;
       return;
     }
     bd.innerHTML = `<div class="ver-row">
