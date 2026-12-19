@@ -18,6 +18,43 @@ HEADER_FILL = PatternFill("solid", fgColor="1F4E79")
 HEADER_FONT = Font(color="FFFFFF", bold=True, size=10)
 CELL_ALIGN = Alignment(vertical="top", wrap_text=True)
 
+
+def tag_image_url(url: str, index: int) -> str:
+    """给图片链接标上顺序：首图 .MAIN.，之后 .image1. / .image2. ...
+
+    https://m.media-amazon.com/images/I/61m8dax6FSL.jpg
+      -> .../61m8dax6FSL.MAIN.jpg         （index=0，首图）
+      -> .../51Rh0kAf1JL.image1.jpg       （index=1）
+      -> .../41eiovDlvPL.image2.jpg       （index=2）
+
+    后缀插在扩展名（.jpg / .png / .webp / .gif ...）之前；带 ?query 的链接
+    也照样只在扩展名前插，query 保持原样。
+    """
+    if not url:
+        return url
+    tag = "MAIN" if index == 0 else f"image{index}"
+    s = str(url).strip()
+    # 拆出 query / fragment，避免误把参数当扩展名
+    cut = len(s)
+    for sep in ("?", "#"):
+        pos = s.find(sep)
+        if pos != -1:
+            cut = min(cut, pos)
+    head, tail = s[:cut], s[cut:]
+    # 只认真正的扩展名（英文短后缀），没有扩展名就加在末尾
+    dot = head.rfind(".")
+    if dot > 0 and 0 < len(head) - dot - 1 <= 6 and head[dot + 1:].isalpha():
+        return f"{head[:dot]}.{tag}{head[dot:]}{tail}"
+    return f"{head}.{tag}{tail}"
+
+
+def tag_images(urls: list, max_n: int | None = None) -> list:
+    """整列图片链接按顺序打标：第 1 张 MAIN，其余 image1..imageN"""
+    out = [tag_image_url(u, i) for i, u in enumerate(urls or [])]
+    if max_n is not None:
+        out = out[:max_n]
+    return out
+
 BASE_COLS = [
     ("sku", "SKU"), ("asin", "ASIN"), ("domain", "站点"), ("url", "采集链接"),
     ("title", "标题"), ("highlights", "商品亮点(小标题)"), ("category", "类目路径"),
@@ -83,7 +120,8 @@ def _headers_and_row(row: dict, max_img: int) -> tuple[list, list]:
     heads += [f"五点{i}" for i in range(1, 6)]
     vals += [(row["bullets"][i] if i < len(row["bullets"]) else "") for i in range(5)]
     heads += [f"主图{i}" for i in range(1, max_img + 1)]
-    vals += [(row["images"][i] if i < len(row["images"]) else "") for i in range(max_img)]
+    imgs = tag_images(row.get("images") or [])
+    vals += [(imgs[i] if i < len(imgs) else "") for i in range(max_img)]
     heads.append("标题字数")
     vals.append(len(row.get("title") or ""))
     return heads, vals
@@ -176,7 +214,7 @@ def build_tool_xlsx(rows: list[dict]) -> bytes:
         vals += [r.get(k, "") for k in ("asin", "domain", "url", "category",
                                         "nodeId", "brand", "price", "rating",
                                         "reviews", "bulletsSource")]
-        imgs = r.get("images") or []
+        imgs = tag_images(r.get("images") or [])
         vals += [imgs[i] if i < len(imgs) else "" for i in range(max_img)]
         ws.append(vals)
         for c in ws[ws.max_row]:
